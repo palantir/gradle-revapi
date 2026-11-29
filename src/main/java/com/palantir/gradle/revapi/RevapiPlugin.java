@@ -22,6 +22,7 @@ import com.palantir.gradle.revapi.config.GroupAndName;
 import java.io.File;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
@@ -43,30 +44,79 @@ public final class RevapiPlugin implements Plugin<Project> {
     public static final String ACCEPT_BREAK_TASK_NAME = "revapiAcceptBreak";
     public static final String ACCEPT_ALL_BREAKS_TASK_NAME = "revapiAcceptAllBreaks";
 
-    @SuppressWarnings("for-rollout:TaskDependsOn")
     @Override
     public void apply(Project project) {
         project.getPluginManager().apply(LifecycleBasePlugin.class);
-        project.getPluginManager().apply(JavaPlugin.class);
 
         @SuppressWarnings("for-rollout:GradleTypesAsFields")
         RevapiExtension extension = project.getExtensions().create("revapi", RevapiExtension.class, project);
 
         ConfigManager configManager = new ConfigManager(configFile(project));
 
+        project.getTasks().register(VERSION_OVERRIDE_TASK_NAME, RevapiVersionOverrideTask.class, task -> {
+            task.getConfigManager().set(configManager);
+        });
+
+        project.getTasks().register(ACCEPT_BREAK_TASK_NAME, RevapiAcceptBreakTask.class, task -> {
+            task.getConfigManager().set(configManager);
+        });
+
         Provider<Optional<OldApi>> maybeOldApi = ResolveOldApi.oldApiProvider(project, extension, configManager);
         Spec<Task> oldApiIsPresent = _task -> maybeOldApi.get().isPresent();
 
-        @SuppressWarnings("for-rollout:deprecation")
+        AtomicBoolean configured = new AtomicBoolean(false);
+
+        project.getPluginManager().withPlugin("java", _applied -> {
+            if (configured.compareAndSet(false, true)) {
+                configureAnalysisTasks(
+                        project,
+                        extension,
+                        configManager,
+                        maybeOldApi,
+                        oldApiIsPresent,
+                        JavaPlugin.COMPILE_CLASSPATH_CONFIGURATION_NAME,
+                        JavaPlugin.API_ELEMENTS_CONFIGURATION_NAME,
+                        JavaPlugin.RUNTIME_ELEMENTS_CONFIGURATION_NAME);
+            }
+        });
+
+        project.getPluginManager().withPlugin("com.android.library", _applied -> {
+            if (configured.compareAndSet(false, true)) {
+                configureAnalysisTasks(
+                        project,
+                        extension,
+                        configManager,
+                        maybeOldApi,
+                        oldApiIsPresent,
+                        "releaseCompileClasspath",
+                        "releaseApiElements",
+                        "releaseApiElements");
+            }
+        });
+
+        project.afterEvaluate(p -> {
+            if (!configured.get()) {
+                p.getPluginManager().apply(JavaPlugin.class);
+            }
+        });
+    }
+
+    @SuppressWarnings({"for-rollout:TaskDependsOn", "for-rollout:deprecation"})
+    private void configureAnalysisTasks(
+            Project project,
+            RevapiExtension extension,
+            ConfigManager configManager,
+            Provider<Optional<OldApi>> maybeOldApi,
+            Spec<Task> oldApiIsPresent,
+            String compileClasspathConfigName,
+            String apiElementsConfigName,
+            String outgoingElementsConfigName) {
+
         TaskProvider<RevapiAnalyzeTask> analyzeTask = project.getTasks()
                 .register("revapiAnalyze", RevapiAnalyzeTask.class, task -> {
-                    // Creating a new configuration instead of using compileClasspath in order to ensure that we
-                    // resolve jars and not classes directories (which is the default unless you set the LibraryElements
-                    // attribute)
                     @SuppressWarnings("for-rollout:ConfigurationAvoidanceRegistration")
                     Configuration revapiNewApi = project.getConfigurations().create("revapiNewApi", conf -> {
-                        conf.extendsFrom(
-                                project.getConfigurations().getByName(JavaPlugin.COMPILE_CLASSPATH_CONFIGURATION_NAME));
+                        conf.extendsFrom(project.getConfigurations().getByName(compileClasspathConfigName));
                         configureApiUsage(project, conf);
                         conf.setCanBeConsumed(false);
                     });
@@ -74,8 +124,7 @@ public final class RevapiPlugin implements Plugin<Project> {
                     @SuppressWarnings("for-rollout:ConfigurationAvoidanceRegistration")
                     Configuration revapiNewApiElements = project.getConfigurations()
                             .create("revapiNewApiElements", conf -> {
-                                conf.extendsFrom(project.getConfigurations()
-                                        .getByName(JavaPlugin.API_ELEMENTS_CONFIGURATION_NAME));
+                                conf.extendsFrom(project.getConfigurations().getByName(apiElementsConfigName));
                                 configureApiUsage(project, conf);
                                 conf.setCanBeConsumed(false);
                             });
@@ -85,7 +134,7 @@ public final class RevapiPlugin implements Plugin<Project> {
                     // we don't want to just grab the output of the 'jar' task, because peiple using
                     // 'com.palantir.shadow-jar' actually publish the output of a different task: 'shadowJar'
                     FileCollection thisJarFile = project.getConfigurations()
-                            .getByName(JavaPlugin.RUNTIME_ELEMENTS_CONFIGURATION_NAME)
+                            .getByName(outgoingElementsConfigName)
                             .getOutgoing()
                             .getArtifacts()
                             .getFiles();
@@ -115,7 +164,6 @@ public final class RevapiPlugin implements Plugin<Project> {
                     task.onlyIf(oldApiIsPresent);
                 });
 
-        @SuppressWarnings("for-rollout:TaskDependsOn")
         TaskProvider<RevapiReportTask> reportTask = project.getTasks()
                 .register("revapi", RevapiReportTask.class, task -> {
                     task.dependsOn(analyzeTask);
@@ -134,14 +182,6 @@ public final class RevapiPlugin implements Plugin<Project> {
             task.getConfigManager().set(configManager);
             task.getAnalysisResultsFile().set(analyzeTask.flatMap(RevapiAnalyzeTask::getAnalysisResultsFile));
             task.onlyIf(oldApiIsPresent);
-        });
-
-        project.getTasks().register(VERSION_OVERRIDE_TASK_NAME, RevapiVersionOverrideTask.class, task -> {
-            task.getConfigManager().set(configManager);
-        });
-
-        project.getTasks().register(ACCEPT_BREAK_TASK_NAME, RevapiAcceptBreakTask.class, task -> {
-            task.getConfigManager().set(configManager);
         });
     }
 
